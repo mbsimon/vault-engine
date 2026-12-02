@@ -26,6 +26,9 @@ const PRICING: Record<string, ModelPricing> = {
   'claude-sonnet-4-6': { input: 3, output: 15, cacheWrite: 3.75, cacheRead: 0.3 },
   'claude-opus-4-8': { input: 5, output: 25, cacheWrite: 6.25, cacheRead: 0.5 },
   'claude-haiku-4-5': { input: 1, output: 5, cacheWrite: 1.25, cacheRead: 0.1 },
+  // Claude 5.5 list prices (llm-gateway policy.json, 2026-12-02).
+  'claude-haiku-5-5': { input: 0.1, output: 0.5, cacheWrite: 0.125, cacheRead: 0.01 },
+  'claude-sonnet-5-5': { input: 2, output: 10, cacheWrite: 2.5, cacheRead: 0.2 },
   // Fireworks serverless (OpenAI-compat provider), July 2026 list prices.
   // cacheWrite mirrors the input rate as a guard — the curator adapter always
   // reports cacheWrite 0 (no write surcharge exists on that API).

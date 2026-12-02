@@ -1,3 +1,4 @@
+import { normalizeHomeOutput } from './page-synthesis.js';
 import type { PageLimits } from './page-templates.js';
 import { callWithTopicBudget, type TopicRequestBudget } from './topic-request-budget.js';
 // allow: SIZE_OK — Task 9 splits topology from this legacy compatibility module.
@@ -189,7 +190,7 @@ export async function synthesize(llm: LlmClient, model: string, evidence: string
     toolDescription: EMIT_TOOL.description,
     schema: EMIT_TOOL.schema,
   });
-  const parsed = HOME_SECTIONS_SCHEMA.parse(output);
+  const parsed = HOME_SECTIONS_SCHEMA.parse(normalizeHomeOutput(output));
   const { memories = [], ...homeOutput } = parsed;
   const sections = renderHomeSections(homeOutput);
   return {

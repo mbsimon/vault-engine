@@ -383,8 +383,17 @@ export async function synthesizeHomeOverview(
   } } : undefined;
   const { output, usage, usageKnown } = await callWithTopicBudget(input.wikiContext ? withWikiCallContext(llm, { ...input.wikiContext, stage: 'home', attempt: 0 }) : llm, budget, evidence =>
     buildHomeRequest({ ...input, generatedAt, evidence: evidence === undefined ? input.evidence : input.evidence + '\n\n' + evidence }));
-  const parsed = HOME_SECTIONS_SCHEMA.safeParse(output);
-  if (!parsed.success) throw new PageSynthesisError({ plan_key: 'home' }, 'invalid home sections', undefined, usage, usageKnown, true);
+  const parsed = HOME_SECTIONS_SCHEMA.safeParse(normalizeHomeOutput(output));
+  if (!parsed.success) {
+    // Keep the rejected output so a schema mismatch with a new model can be diagnosed.
+    try {
+      const { writeFileSync } = await import('node:fs');
+      const dir = process.env.CURATOR_DEBUG_DIR ?? '/tmp';
+      writeFileSync(`${dir}/home-invalid-${Date.now()}.json`,
+        JSON.stringify({ issues: parsed.error.issues, output }, null, 2));
+    } catch { /* diagnostics only */ }
+    throw new PageSynthesisError({ plan_key: 'home' }, 'invalid home sections', undefined, usage, usageKnown, true);
+  }
   const { memories = [], ...homeOutput } = parsed.data;
   let sections: WikiSections;
   try {
@@ -593,4 +602,24 @@ function targetLabel(target: NodeRef): string {
 
 function assertNever(value: never): never {
   throw new PageSynthesisError({ plan_key: 'unknown' }, `unsupported action ${JSON.stringify(value)}`);
+}
+
+/**
+ * Newer Claude models (Sonnet 5.5) can send null for an optional field they leave empty,
+ * which the strict schema rejects, losing the whole wiki build. Drop null optional values
+ * (top level and inside focus/open_threads items) before validating. Unknown keys and
+ * malformed memories still fail, as the strict home boundary intends.
+ */
+export function normalizeHomeOutput(output: unknown): unknown {
+  if (output === null || typeof output !== 'object' || Array.isArray(output)) return output;
+  const dropNulls = (value: unknown): unknown =>
+    value !== null && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).filter(([, v]) => v !== null))
+      : value;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(output)) {
+    if (value === null && ['at_a_glance', 'sources', 'memories'].includes(key)) continue;
+    out[key] = (key === 'focus' || key === 'open_threads') && Array.isArray(value) ? value.map(dropNulls) : value;
+  }
+  return out;
 }
