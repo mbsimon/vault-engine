@@ -199,11 +199,24 @@ export interface AnalyzerRunner {
   analyze(root: string, spec: AnalyzeSpec): Promise<AnalyzeReport>;
 }
 
-export interface AnalyzerCommand {
-  executable: string;
-  /** Arguments placed before the Analyzer operation, such as the CLI script path. */
-  args: string[];
+/** What one Analyzer CLI run printed, and how it exited. */
+export interface AnalyzerOutput {
+  code: number | null;
+  stdout: string;
+  stderr: string;
 }
+
+export type AnalyzerCommand =
+  | {
+    executable: string;
+    /** Arguments placed before the Analyzer operation, such as the CLI script path. */
+    args: string[];
+  }
+  /**
+   * Runs the CLI with these arguments some other way. Tests use it to keep one Analyzer
+   * process for many runs instead of starting Node for each.
+   */
+  | { run(args: string[]): Promise<AnalyzerOutput> };
 
 /** The built CLI inside a monorepo checkout. */
 export function analyzerCommandForRepo(repoRoot: string): AnalyzerCommand {
@@ -245,25 +258,32 @@ function expectReport<T>(schema: z.ZodType<T>, data: unknown): T {
   return parsed.data;
 }
 
-async function runAnalyzer(command: AnalyzerCommand, args: string[]): Promise<unknown> {
-  const stdout = await new Promise<string>((resolve, reject) => {
-    const child = spawn(command.executable, [...command.args, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+function spawnAnalyzer(executable: string, args: string[]): Promise<AnalyzerOutput> {
+  return new Promise<AnalyzerOutput>((resolve, reject) => {
+    const child = spawn(executable, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     const out: Buffer[] = [];
     const err: Buffer[] = [];
     child.stdout.on('data', chunk => out.push(chunk));
     child.stderr.on('data', chunk => err.push(chunk));
     child.on('error', error => reject(new AnalyzerError('ANALYZER_FAILED', `Vault Analyzer could not run: ${error.message}`)));
-    child.on('close', code => {
-      const text = Buffer.concat(out).toString('utf8');
-      // Exit codes 1 and 2 still carry a JSON envelope on stdout.
-      if (code !== 0 && !text.trim()) {
-        const detail = Buffer.concat(err).toString('utf8').trim() || `exit code ${code}`;
-        reject(new AnalyzerError('ANALYZER_FAILED', `Vault Analyzer could not run: ${detail}`));
-        return;
-      }
-      resolve(text);
-    });
+    child.on('close', code => resolve({
+      code,
+      stdout: Buffer.concat(out).toString('utf8'),
+      stderr: Buffer.concat(err).toString('utf8'),
+    }));
   });
+}
+
+async function runAnalyzer(command: AnalyzerCommand, args: string[]): Promise<unknown> {
+  const output = 'run' in command
+    ? await command.run(args)
+    : await spawnAnalyzer(command.executable, [...command.args, ...args]);
+  const stdout = output.stdout;
+  // Exit codes 1 and 2 still carry a JSON envelope on stdout.
+  if (output.code !== 0 && !stdout.trim()) {
+    const detail = output.stderr.trim() || `exit code ${output.code}`;
+    throw new AnalyzerError('ANALYZER_FAILED', `Vault Analyzer could not run: ${detail}`);
+  }
   let envelope: unknown;
   try {
     envelope = JSON.parse(stdout);

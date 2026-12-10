@@ -1,9 +1,12 @@
 import { SEED_MODELS } from '@vault/settings-registry';
+import { spawn } from 'node:child_process';
+import type { Socket } from 'node:net';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import type { AnalyzerCommand } from '../src/analyzer.js';
+import type { AnalyzerCommand, AnalyzerOutput } from '../src/analyzer.js';
 import type { AnswerId } from '../src/answers.js';
 import { EngineToolError, type EngineCall } from '../src/engine-client.js';
 import { createSystemHost, type Host } from '../src/host.js';
@@ -12,11 +15,69 @@ import type { ServicePlan } from '../src/review.js';
 
 export const REPO_ROOT = resolve(fileURLToPath(new URL('.', import.meta.url)), '..', '..', '..');
 
-/** Runs Vault Analyzer from Engine's TypeScript source, so tests need no Engine build. */
-export const SOURCE_ANALYZER: AnalyzerCommand = {
+const ANALYZER_CLI_SOURCE = join(REPO_ROOT, 'packages', 'engine', 'src', 'analyzer', 'cli.ts');
+
+/**
+ * Runs Vault Analyzer from Engine's TypeScript source, so tests need no Engine build, as a
+ * new process for every run, the way the installer runs the built CLI. Slow (Node and tsx
+ * start each time); most tests use SOURCE_ANALYZER.
+ */
+export const SPAWNED_SOURCE_ANALYZER: AnalyzerCommand = {
   executable: process.execPath,
-  args: ['--import', 'tsx', join(REPO_ROOT, 'packages', 'engine', 'src', 'analyzer', 'cli.ts')],
+  args: ['--import', 'tsx', ANALYZER_CLI_SOURCE],
 };
+
+let analyzerServer: ReturnType<typeof startAnalyzerServer> | undefined;
+
+/**
+ * Runs Vault Analyzer from Engine's TypeScript source in one process kept for the whole
+ * test file (test/analyzer-server.ts). Starting a process per run made tests with several
+ * Analyzer runs time out on CI.
+ */
+export const SOURCE_ANALYZER: AnalyzerCommand = {
+  run: args => (analyzerServer ??= startAnalyzerServer()).run(args),
+};
+
+function startAnalyzerServer() {
+  const server = join(REPO_ROOT, 'packages', 'installer', 'test', 'analyzer-server.ts');
+  const child = spawn(process.execPath, ['--import', 'tsx', server, ANALYZER_CLI_SOURCE], {
+    stdio: ['pipe', 'pipe', 'inherit'],
+  });
+  const pending = new Map<number, { resolve(output: AnalyzerOutput): void; reject(error: Error): void }>();
+  let nextId = 0;
+  // Hold the test process open only while a run is waiting; it exits when stdin closes.
+  const hold = (on: boolean) => {
+    // A child's pipes are sockets, which the stream types do not say.
+    for (const handle of [child, child.stdin as unknown as Socket, child.stdout as unknown as Socket]) {
+      if (on) handle.ref(); else handle.unref();
+    }
+  };
+  hold(false);
+  const fail = (error: Error) => {
+    analyzerServer = undefined;
+    for (const waiting of pending.values()) waiting.reject(error);
+    pending.clear();
+    hold(false);
+  };
+  child.on('error', fail);
+  child.on('exit', code => fail(new Error(`the test Analyzer process exited with code ${code}`)));
+  createInterface({ input: child.stdout }).on('line', line => {
+    const { id, ...output } = JSON.parse(line) as AnalyzerOutput & { id: number };
+    pending.get(id)?.resolve(output);
+    pending.delete(id);
+    if (pending.size === 0) hold(false);
+  });
+  return {
+    run(args: string[]): Promise<AnalyzerOutput> {
+      const id = nextId++;
+      return new Promise<AnalyzerOutput>((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        hold(true);
+        child.stdin.write(`${JSON.stringify({ id, args })}\n`);
+      });
+    },
+  };
+}
 
 /** The services as a test host would run them. */
 export const TEST_SERVICES: ServicePlan = {
